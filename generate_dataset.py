@@ -5,11 +5,34 @@ import subprocess
 import datetime
 
 from skimage import io
-from scipy.misc import imresize
+from PIL import Image as _PIL_Image
+import numpy as _np
 
 from multiprocessing import Pool
-from pytube import YouTube
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import yt_dlp
+from tqdm import tqdm
 from time import sleep
+
+N_DOWNLOAD_WORKERS = 4  # parallel video downloads (keep low to avoid rate-limiting)
+N_CPUS = 32
+
+
+def _parse_txt(txt_file):
+    dir_name = txt_file.split('/')[-1]
+    seq_name = dir_name.split('.')[0]
+    with open(txt_file, "r") as f:
+        lines = f.readlines()
+    youtube_url = lines[0].strip()
+    list_timestamps = [int(line.split(' ')[0]) for line in lines[1:] if line.strip()]
+    return youtube_url, seq_name, list_timestamps
+
+
+def imresize(arr, size, interp='bilinear'):
+    pil_img = _PIL_Image.fromarray(arr)
+    return _np.array(pil_img.resize((size[1], size[0]), _PIL_Image.BILINEAR))
+
 
 class Data:
     def __init__(self, url, seqname, list_timestamps):
@@ -30,11 +53,10 @@ class Data:
 
 def process(data, seq_id, videoname, output_root):
     seqname = data.list_seqnames[seq_id]
-    if not os.path.exists(output_root + seqname):
-        os.makedirs(output_root + seqname)
-    else:
-        print("[INFO] Something Wrong, stop process")
-        return True
+    if os.path.exists(output_root + seqname):
+        print("[INFO] Skipping already downloaded sequence: {}".format(seqname))
+        return False
+    os.makedirs(output_root + seqname)
 
     list_str_timestamps = []
     for timestamp in data.list_list_timestamps[seq_id]:
@@ -79,95 +101,89 @@ class DataDownloader:
         print("[INFO] Loading data list ... ",end='')
         self.dataroot = dataroot
         self.list_seqnames = sorted(glob.glob(dataroot + '/*.txt'))
-        self.output_root = './dataset/' + mode + '/'
+        self.output_root = './data/RealEstate10K/dataset/' + mode + '/'
         self.mode =  mode
 
-        self.isDone = False
         if not os.path.exists(self.output_root):
             os.makedirs(self.output_root)
-        else:
-            print("[INFO] The output dir has already existed.")
-            self.isDone = True
 
         self.list_data = []
-        if not self.isDone:
-            for txt_file in self.list_seqnames:
-                dir_name = txt_file.split('/')[-1]
-                seq_name = dir_name.split('.')[0]
+        with ThreadPoolExecutor(max_workers=N_CPUS) as executor:
+            results = list(tqdm(
+                executor.map(_parse_txt, self.list_seqnames),
+                total=len(self.list_seqnames), desc="Loading"
+            ))
 
-                # extract info from txt
-                seq_file = open(txt_file, "r")
-                lines = seq_file.readlines()
-                youtube_url = ""
-                list_timestamps= []
-                for idx, line in enumerate(lines):
-                    if idx == 0:
-                        youtube_url = line.strip()
-                    else:
-                        timestamp = int(line.split(' ')[0])
-                        list_timestamps.append(timestamp)
-                seq_file.close()
-
-                isRegistered = False
-                for i in range(len(self.list_data)):
-                    if youtube_url == self.list_data[i].url:
-                        isRegistered = True
-                        self.list_data[i].add(seq_name, list_timestamps)
-                    else:
-                        pass
-
-                if not isRegistered:
-                    self.list_data.append(Data(youtube_url, seq_name, list_timestamps))
-
-            # self.list_data.reverse()
-            print(" Done! ")
-            print("[INFO] {} movies are used in {} mode".format(len(self.list_data), self.mode))
-
-
-    def Run(self):
-        print("[INFO] Start downloading {} movies".format(len(self.list_data)))
-
-        for global_count, data in enumerate(self.list_data):
-            print("[INFO] Downloading {} ".format(data.url))
-            try :
-                # sometimes this fails because of known issues of pytube and unknown factors
-                yt = YouTube(data.url)
-                stream = yt.streams.first()
-                stream.download('./','current_'+mode)
-            except :
-                failure_log = open('failed_videos_'+mode+'.txt', 'a')
-                for seqname in data.list_seqnames:
-                    failure_log.writelines(seqname + '\n')
-                failure_log.close()
-                continue
-
-            sleep(1)
-
-            videoname_candinate_list = glob.glob('./*')
-            for videoname_candinate in videoname_candinate_list:
-                if videoname_candinate.split('.')[-2] == '/current_'+mode:
-                    videoname = videoname_candinate
-
-            if len(data) == 1: # len(data) is len(data.list_seqnames)
-                process(data, 0, videoname, self.output_root)
+        # aggregate by URL (sequential, fast)
+        url_to_idx = {}
+        for youtube_url, seq_name, list_timestamps in results:
+            if youtube_url in url_to_idx:
+                self.list_data[url_to_idx[youtube_url]].add(seq_name, list_timestamps)
             else:
-                with Pool(processes=4) as pool:
-                    pool.map(wrap_process, [(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
-                # list_flags = joblib.Parallel(n_jobs=4,backend="multiprocessing")([joblib.delayed(process)(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
+                url_to_idx[youtube_url] = len(self.list_data)
+                self.list_data.append(Data(youtube_url, seq_name, list_timestamps))
 
-            # remove videos
-            command = "rm " + videoname 
-            os.system(command)
+        print(" Done! ")
+        print("[INFO] {} movies are used in {} mode".format(len(self.list_data), self.mode))
 
-            if self.isDone:
-                return False
+
+    def _download_and_process(self, data, worker_id, mode, log_lock):
+        if all(os.path.exists(self.output_root + s) for s in data.list_seqnames):
+            return "skipped"
+
+        videoname = './current_{}_worker{}.mp4'.format(mode, worker_id)
+        ydl_opts = {
+            'outtmpl': videoname,
+            'format': 'bestvideo[ext=mp4]/best[ext=mp4]/best',
+            'quiet': True,
+        }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([data.url])
+        except Exception as e:
+            with log_lock:
+                with open('failed_videos_{}.txt'.format(mode), 'a') as f:
+                    for seqname in data.list_seqnames:
+                        f.write(seqname + '\n')
+            return "failed: {}".format(e)
+
+        sleep(1)
+
+        inner_workers = max(1, N_CPUS // N_DOWNLOAD_WORKERS)
+        if len(data) == 1:
+            process(data, 0, videoname, self.output_root)
+        else:
+            with Pool(processes=inner_workers) as pool:
+                pool.map(wrap_process, [(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
+
+        os.remove(videoname)
+        return "done"
+
+    def Run(self, mode):
+        print("[INFO] Start downloading {} movies".format(len(self.list_data)))
+        log_lock = threading.Lock()
+
+        with ThreadPoolExecutor(max_workers=N_DOWNLOAD_WORKERS) as executor:
+            futures = {
+                executor.submit(self._download_and_process, data, i % N_DOWNLOAD_WORKERS, mode, log_lock): data.url
+                for i, data in enumerate(self.list_data)
+            }
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Downloading"):
+                url = futures[future]
+                result = future.result()
+                if result == "skipped":
+                    tqdm.write("[INFO] Skipped: {}".format(url))
+                elif result.startswith("failed"):
+                    tqdm.write("[WARNING] Failed: {} ({})".format(url, result))
+                else:
+                    tqdm.write("[INFO] Done: {}".format(url))
 
         return True
 
     def Show(self):
         print("########################################")
         global_count = 0
-        for data in self.list_data:
+        for data in tqdm(self.list_data, desc="Sequences"):
             print(" URL : {}".format(data.url))
             for idx in range(len(data)):
                 print(" SEQ_{} : {}".format(idx, data.list_seqnames[idx]))
@@ -191,11 +207,11 @@ if __name__ == "__main__":
         print("invalid mode")
         quit()
 
-    dataroot = "./RealEstate10K/" + mode
+    dataroot = "./data/RealEstate10K/" + mode
     downloader = DataDownloader(dataroot, mode)
 
     downloader.Show()
-    isOK = downloader.Run()
+    isOK = downloader.Run(mode)
 
     if isOK:
         print("Done!")

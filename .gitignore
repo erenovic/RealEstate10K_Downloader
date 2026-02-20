@@ -8,3 +8,5 @@ compute_size.py
 *.png
 *.txt
 *.mp4
+*.pyc
+__pycache__/
