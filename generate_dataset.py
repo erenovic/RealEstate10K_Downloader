@@ -31,7 +31,7 @@ def _parse_txt(txt_file):
 
 def imresize(arr, size, interp='bilinear'):
     pil_img = _PIL_Image.fromarray(arr)
-    return _np.array(pil_img.resize((size[1], size[0]), _PIL_Image.BILINEAR))
+    return _np.array(pil_img.resize((size[1], size[0]), _PIL_Image.Resampling.BILINEAR))
 
 
 class Data:
@@ -70,7 +70,11 @@ def process(data, seq_id, videoname, output_root):
 
     # extract frames from a video
     for idx, str_timestamp in enumerate(list_str_timestamps):
-        command = 'ffmpeg -ss '+str_timestamp+' -i '+videoname+' -vframes 1 -f image2 '+output_root+seqname+'/'+str(data.list_list_timestamps[seq_id][idx])+'.png'
+        command = (
+            'ffmpeg -loglevel quiet -ss ' + str_timestamp + ' -i '+ videoname +
+            ' -vframes 1 -f image2 ' + output_root+seqname + '/' + 
+            str(data.list_list_timestamps[seq_id][idx]) + '.png'
+        )
         # print("current command is {}".format(command))
         os.system(command)
 
@@ -101,11 +105,20 @@ class DataDownloader:
         print("[INFO] Loading data list ... ",end='')
         self.dataroot = dataroot
         self.list_seqnames = sorted(glob.glob(dataroot + '/*.txt'))
-        self.output_root = './data/RealEstate10K/dataset/' + mode + '/'
+        self.dataset_root = './data/RealEstate10K/dataset/'
+        self.output_root = self.dataset_root + mode + '/'
         self.mode =  mode
 
         if not os.path.exists(self.output_root):
             os.makedirs(self.output_root)
+
+        self.completed_path = self.output_root + f'{mode}_completed.txt'
+        if os.path.exists(self.completed_path):
+            with open(self.completed_path, 'r') as f:
+                self.completed_seqs = set(line.strip() for line in f if line.strip())
+            print("[INFO] Loaded {} already completed sequences".format(len(self.completed_seqs)))
+        else:
+            self.completed_seqs = set()
 
         self.list_data = []
         with ThreadPoolExecutor(max_workers=N_CPUS) as executor:
@@ -128,7 +141,12 @@ class DataDownloader:
 
 
     def _download_and_process(self, data, worker_id, mode, log_lock):
-        if all(os.path.exists(self.output_root + s) for s in data.list_seqnames):
+        # skip only sequences already marked complete in the index
+        pending_seq_ids = [
+            i for i, s in enumerate(data.list_seqnames)
+            if s not in self.completed_seqs
+        ]
+        if not pending_seq_ids:
             return "skipped"
 
         videoname = './current_{}_worker{}.mp4'.format(mode, worker_id)
@@ -143,20 +161,28 @@ class DataDownloader:
         except Exception as e:
             with log_lock:
                 with open('failed_videos_{}.txt'.format(mode), 'a') as f:
-                    for seqname in data.list_seqnames:
-                        f.write(seqname + '\n')
+                    for seq_id in pending_seq_ids:
+                        f.write(data.list_seqnames[seq_id] + '\n')
             return "failed: {}".format(e)
 
         sleep(1)
 
         inner_workers = max(1, N_CPUS // N_DOWNLOAD_WORKERS)
-        if len(data) == 1:
-            process(data, 0, videoname, self.output_root)
+        if len(pending_seq_ids) == 1:
+            process(data, pending_seq_ids[0], videoname, self.output_root)
         else:
             with Pool(processes=inner_workers) as pool:
-                pool.map(wrap_process, [(data, seq_id, videoname, self.output_root) for seq_id in range(len(data))])
+                pool.map(wrap_process, [(data, seq_id, videoname, self.output_root) for seq_id in pending_seq_ids])
 
         os.remove(videoname)
+
+        # mark all pending sequences as completed in the index
+        with log_lock:
+            with open(self.completed_path, 'a') as f:
+                for seq_id in pending_seq_ids:
+                    f.write(data.list_seqnames[seq_id] + '\n')
+            self.completed_seqs.update(data.list_seqnames[i] for i in pending_seq_ids)
+
         return "done"
 
     def Run(self, mode):
